@@ -10,6 +10,8 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse
 import os
 from pathlib import Path
+from sqlalchemy import Column, ForeignKey, Integer, String, UniqueConstraint, create_engine
+from sqlalchemy.orm import Session, declarative_base, relationship, sessionmaker
 
 app = FastAPI(title="Mergington High School API",
               description="API for viewing and signing up for extracurricular activities")
@@ -19,8 +21,8 @@ current_dir = Path(__file__).parent
 app.mount("/static", StaticFiles(directory=os.path.join(Path(__file__).parent,
           "static")), name="static")
 
-# In-memory activity database
-activities = {
+# Initial seed data used to populate the database once.
+INITIAL_ACTIVITIES = {
     "Chess Club": {
         "description": "Learn strategies and compete in chess tournaments",
         "schedule": "Fridays, 3:30 PM - 5:00 PM",
@@ -78,6 +80,111 @@ activities = {
 }
 
 
+DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./activities.db")
+
+engine_kwargs = {}
+if DATABASE_URL.startswith("sqlite"):
+    engine_kwargs["connect_args"] = {"check_same_thread": False}
+
+engine = create_engine(DATABASE_URL, **engine_kwargs)
+SessionLocal = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+Base = declarative_base()
+
+
+class Activity(Base):
+    __tablename__ = "activities"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String, nullable=False, unique=True, index=True)
+    description = Column(String, nullable=False)
+    schedule = Column(String, nullable=False)
+    max_participants = Column(Integer, nullable=False)
+    signups = relationship("Signup", back_populates="activity",
+                           cascade="all, delete-orphan")
+
+
+class Participant(Base):
+    __tablename__ = "participants"
+
+    id = Column(Integer, primary_key=True, index=True)
+    email = Column(String, nullable=False, unique=True, index=True)
+    signups = relationship("Signup", back_populates="participant",
+                           cascade="all, delete-orphan")
+
+
+class Signup(Base):
+    __tablename__ = "signups"
+    __table_args__ = (
+        UniqueConstraint("activity_id", "participant_id", name="uq_activity_participant"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    activity_id = Column(Integer, ForeignKey("activities.id", ondelete="CASCADE"), nullable=False)
+    participant_id = Column(Integer, ForeignKey("participants.id", ondelete="CASCADE"), nullable=False)
+
+    activity = relationship("Activity", back_populates="signups")
+    participant = relationship("Participant", back_populates="signups")
+
+
+def initialize_database() -> None:
+    Base.metadata.create_all(bind=engine)
+
+    with SessionLocal() as db:
+        has_activities = db.query(Activity).first() is not None
+        if has_activities:
+            return
+
+        for name, details in INITIAL_ACTIVITIES.items():
+            activity = Activity(
+                name=name,
+                description=details["description"],
+                schedule=details["schedule"],
+                max_participants=details["max_participants"],
+            )
+            db.add(activity)
+            db.flush()
+
+            for email in details["participants"]:
+                participant = db.query(Participant).filter(Participant.email == email).first()
+                if participant is None:
+                    participant = Participant(email=email)
+                    db.add(participant)
+                    db.flush()
+
+                db.add(Signup(activity_id=activity.id, participant_id=participant.id))
+
+        db.commit()
+
+
+@app.on_event("startup")
+def startup() -> None:
+    initialize_database()
+
+
+def get_db() -> Session:
+    return SessionLocal()
+
+
+def load_activity(db: Session, activity_name: str) -> Activity | None:
+    return db.query(Activity).filter(Activity.name == activity_name).first()
+
+
+def build_activities_response(db: Session) -> dict:
+    response = {}
+    activities = db.query(Activity).order_by(Activity.name.asc()).all()
+
+    for activity in activities:
+        participants = sorted(signup.participant.email for signup in activity.signups)
+        response[activity.name] = {
+            "description": activity.description,
+            "schedule": activity.schedule,
+            "max_participants": activity.max_participants,
+            "participants": participants,
+        }
+
+    return response
+
+
 @app.get("/")
 def root():
     return RedirectResponse(url="/static/index.html")
@@ -85,48 +192,72 @@ def root():
 
 @app.get("/activities")
 def get_activities():
-    return activities
+    db = get_db()
+    try:
+        return build_activities_response(db)
+    finally:
+        db.close()
 
 
 @app.post("/activities/{activity_name}/signup")
 def signup_for_activity(activity_name: str, email: str):
     """Sign up a student for an activity"""
-    # Validate activity exists
-    if activity_name not in activities:
-        raise HTTPException(status_code=404, detail="Activity not found")
+    db = get_db()
+    try:
+        activity = load_activity(db, activity_name)
 
-    # Get the specific activity
-    activity = activities[activity_name]
+        if activity is None:
+            raise HTTPException(status_code=404, detail="Activity not found")
 
-    # Validate student is not already signed up
-    if email in activity["participants"]:
-        raise HTTPException(
-            status_code=400,
-            detail="Student is already signed up"
-        )
+        participant = db.query(Participant).filter(Participant.email == email).first()
+        if participant is None:
+            participant = Participant(email=email)
+            db.add(participant)
+            db.flush()
 
-    # Add student
-    activity["participants"].append(email)
-    return {"message": f"Signed up {email} for {activity_name}"}
+        existing_signup = db.query(Signup).filter(
+            Signup.activity_id == activity.id,
+            Signup.participant_id == participant.id,
+        ).first()
+        if existing_signup is not None:
+            raise HTTPException(status_code=400, detail="Student is already signed up")
+
+        signed_up_count = db.query(Signup).filter(Signup.activity_id == activity.id).count()
+        if signed_up_count >= activity.max_participants:
+            raise HTTPException(status_code=400, detail="Activity is full")
+
+        db.add(Signup(activity_id=activity.id, participant_id=participant.id))
+        db.commit()
+
+        return {"message": f"Signed up {email} for {activity_name}"}
+    finally:
+        db.close()
 
 
 @app.delete("/activities/{activity_name}/unregister")
 def unregister_from_activity(activity_name: str, email: str):
     """Unregister a student from an activity"""
-    # Validate activity exists
-    if activity_name not in activities:
-        raise HTTPException(status_code=404, detail="Activity not found")
+    db = get_db()
+    try:
+        activity = load_activity(db, activity_name)
 
-    # Get the specific activity
-    activity = activities[activity_name]
+        if activity is None:
+            raise HTTPException(status_code=404, detail="Activity not found")
 
-    # Validate student is signed up
-    if email not in activity["participants"]:
-        raise HTTPException(
-            status_code=400,
-            detail="Student is not signed up for this activity"
-        )
+        participant = db.query(Participant).filter(Participant.email == email).first()
+        if participant is None:
+            raise HTTPException(status_code=400, detail="Student is not signed up for this activity")
 
-    # Remove student
-    activity["participants"].remove(email)
-    return {"message": f"Unregistered {email} from {activity_name}"}
+        signup = db.query(Signup).filter(
+            Signup.activity_id == activity.id,
+            Signup.participant_id == participant.id,
+        ).first()
+        if signup is None:
+            raise HTTPException(status_code=400, detail="Student is not signed up for this activity")
+
+        db.delete(signup)
+        db.commit()
+
+        return {"message": f"Unregistered {email} from {activity_name}"}
+    finally:
+        db.close()
