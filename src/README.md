@@ -12,13 +12,21 @@ A super simple FastAPI application that allows students to view and sign up for 
 1. Install the dependencies:
 
    ```
-   pip install fastapi uvicorn
+   pip install -r ../requirements.txt
    ```
 
-2. Run the application:
+2. Configure the database URL:
 
    ```
-   python app.py
+   export DATABASE_URL="postgresql+psycopg://postgres:postgres@localhost:5432/activities"
+   ```
+
+   If `DATABASE_URL` is not set, the app uses a local SQLite file (`activities.db`) so you can run it without PostgreSQL.
+
+3. Run the application:
+
+   ```
+   uvicorn app:app --reload
    ```
 
 3. Open your browser and go to:
@@ -31,6 +39,7 @@ A super simple FastAPI application that allows students to view and sign up for 
 | ------ | ----------------------------------------------------------------- | ------------------------------------------------------------------- |
 | GET    | `/activities`                                                     | Get all activities with their details and current participant count |
 | POST   | `/activities/{activity_name}/signup?email=student@mergington.edu` | Sign up for an activity                                             |
+| DELETE | `/activities/{activity_name}/unregister?email=student@mergington.edu` | Remove a student from an activity                                   |
 
 ## Data Model
 
@@ -47,4 +56,10 @@ The application uses a simple data model with meaningful identifiers:
    - Name
    - Grade level
 
-All data is stored in memory, which means data will be reset when the server restarts.
+Data is now persisted in a relational database using SQLAlchemy models:
+
+- `Activity`
+- `Participant`
+- `Signup`
+
+Tables are created automatically on startup and initial sample activities are seeded the first time the app runs.
